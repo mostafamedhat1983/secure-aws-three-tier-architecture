@@ -45,7 +45,7 @@ locals {
     asg_desired_capacity           = 2
     asg_max_size                   = 4
     app_secret_name                = "vault/app"
-    secret_recovery_window_in_days = 7
+    secret_recovery_window_in_days = 0
     db_name                        = "vaultdb"
     db_engine_version              = "8.4"
     db_parameter_group_family      = "mysql8.4"
