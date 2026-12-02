@@ -2,653 +2,588 @@
 
 # SecureVault — Secure AWS Three-Tier Architecture
 
-A security-focused AWS infrastructure project that deploys a containerized secrets-management application using Terraform. The project demonstrates network segmentation, private application and database tiers, least-privilege IAM, application-level encryption, AWS Secrets Manager, AWS WAF, audit logging, threat detection, and infrastructure monitoring.
+SecureVault is a security-focused secrets-management application deployed on AWS using Terraform. It allows users to securely store and retrieve sensitive information through two distinct protection mechanisms: **bcrypt hashing for user account passwords** and **Fernet encryption for user-saved vault secrets**.
 
-The main focus is the **AWS architecture, infrastructure security, and repeatable Infrastructure as Code deployment**. The application provides a workload through which these controls can be demonstrated.
+Account passwords are stored as one-way hashes, while vault entries are encrypted before being stored in MySQL and decrypted only when requested by their authenticated owner.
+
+The project combines this application with a hardened, highly available AWS three-tier architecture, demonstrating network segmentation, private application and database tiers, least-privilege IAM, container hardening, AWS Secrets Manager, encryption, threat detection, audit logging, and infrastructure monitoring.
+
+The main focus is **AWS architecture, infrastructure security, and repeatable Infrastructure as Code deployment**.
+
+## Architecture Diagram
+
+![SecureVault Architecture](./docs/images/securevault-architecture.svg)
+
+*SecureVault AWS architecture deployed across two Availability Zones.*
 
 ---
 
 ## Table of Contents
 
-- [Project Overview](#project-overview)
-- [Architecture](#architecture)
-  - [Architecture Diagram](#architecture-diagram)
-  - [Request Flow](#request-flow)
-  - [VPC and Subnet Layout](#vpc-and-subnet-layout)
-  - [Security Group Traffic Flow](#security-group-traffic-flow)
-- [Application Overview](#application-overview)
-  - [Frontend and Backend](#frontend-and-backend)
-  - [Authentication and Vault Encryption](#authentication-and-vault-encryption)
-  - [Application Secrets](#application-secrets)
-- [Infrastructure and Deployment](#infrastructure-and-deployment)
-  - [Compute and Auto Scaling](#compute-and-auto-scaling)
-  - [Load Balancers](#load-balancers)
-  - [Container Image Deployment](#container-image-deployment)
-- [Security Controls](#security-controls)
-  - [Network Isolation](#network-isolation)
-  - [IAM and Instance Access](#iam-and-instance-access)
-  - [Container Hardening](#container-hardening)
-  - [AWS WAF and Image Scanning](#aws-waf-and-image-scanning)
-  - [Encryption](#encryption)
+- [Architecture Overview](#architecture-overview)
+- [Application Request Flow](#application-request-flow)
+- [Network Architecture and Security Groups](#network-architecture-and-security-groups)
+- [Application Security](#application-security)
+- [Container Security](#container-security)
+- [AWS Infrastructure](#aws-infrastructure)
+- [Identity and Secrets Management](#identity-and-secrets-management)
 - [Logging, Monitoring, and Threat Detection](#logging-monitoring-and-threat-detection)
-- [Terraform Structure](#terraform-structure)
-- [Prerequisites](#prerequisites)
-- [Resources Managed Outside Terraform](#resources-managed-outside-terraform)
-- [Build and Deploy](#build-and-deploy)
-- [Application Access and Operations](#application-access-and-operations)
-- [Validation Checklist](#validation-checklist)
+- [Terraform and Remote State](#terraform-and-remote-state)
+- [Prerequisites and Deployment](#prerequisites-and-deployment)
+- [Validation](#validation)
+- [Resources Created Manually](#resources-created-manually)
 - [Destroying the Infrastructure](#destroying-the-infrastructure)
-- [Current Limitations and Future Work](#current-limitations-and-future-work)
-- [License](#license)
+- [Planned Improvements](#planned-improvements)
 
 ---
 
-## Project Overview
+## Architecture Overview
 
-SecureVault is a web-based secrets-management application. Users can store, manage, retrieve, and delete sensitive information such as passwords and private credentials. Each vault entry is encrypted by the backend before it is stored in MySQL. User login passwords are stored as secure hashes, and a separate key signs Flask session cookies.
+SecureVault uses a three-tier architecture deployed across two AWS Availability Zones. Public access, application processing, and database storage are separated into distinct network tiers.
 
-The application is split into three logical tiers:
+### Main components
 
-| Tier | Technology | Responsibility |
-|---|---|---|
-| Frontend | Nginx | Serves the web interface and proxies API requests to the backend |
-| Backend | Python, Flask, Gunicorn | Authentication, session handling, vault encryption/decryption, and database operations |
-| Database | Amazon RDS for MySQL 8.4 | Stores user accounts and encrypted vault entries |
+| Component | Purpose |
+|---|---|
+| Amazon VPC | Isolated network environment |
+| Public and private subnets | Separate public access, application tiers, and database storage |
+| Public and internal ALBs | Separate external access from internal application traffic |
+| EC2 Auto Scaling Groups | Maintain and scale frontend and backend instances |
+| Amazon RDS MySQL | Stores application data and encrypted vault entries |
+| Amazon ECR | Stores frontend and backend container images |
+| AWS Secrets Manager | Stores application keys and database credentials |
+| Route 53 | Provides private DNS resolution |
+| AWS WAF | Protects the public application endpoint |
+| CloudWatch, CloudTrail, GuardDuty | Monitoring, audit logging, and threat detection |
 
-The frontend and backend are packaged as separate Docker images. The AWS infrastructure is provisioned through reusable Terraform modules. Application development was assisted by Claude AI.
+### Availability and scaling
 
-### Project objectives
+Frontend and backend run in separate Auto Scaling Groups.
 
-- Separate the public entry point, frontend, backend, and database into network tiers.
-- Keep EC2 instances and the database private; do not expose them directly to the internet.
-- Restrict tier-to-tier communication to explicitly required ports and security-group references.
-- Use EC2 IAM roles instead of static AWS credentials on instances.
-- Retrieve application keys and database credentials through AWS Secrets Manager.
-- Encrypt vault entries before storing them in MySQL.
-- Protect the public application entry point with AWS WAF.
-- Collect AWS account activity and load-balancer/database logs.
-- Monitor selected infrastructure health metrics with CloudWatch.
-- Manage the AWS infrastructure using Terraform modules.
+| Setting | Frontend | Backend |
+|---|---:|---:|
+| Minimum instances | 2 | 2 |
+| Desired instances | 2 | 2 |
+| Maximum instances | 4 | 4 |
+| Availability Zones | 2 | 2 |
+| Scaling policy | CPU target tracking | CPU target tracking |
+| CPU target | 50% | 50% |
 
-## Architecture
+Each tier starts with one instance in each Availability Zone. Auto Scaling adjusts capacity according to the configured CPU target.
 
-### Architecture Diagram
+The database uses an Amazon RDS Multi-AZ deployment. Its standby provides failover capability; it is not used as a normal read endpoint.
 
-The following diagram is the supplied project architecture image. It is stored in the repository at `docs/images/securevault-architecture.svg`.
+---
 
-![SecureVault AWS architecture](docs/images/securevault-architecture.svg)
+## Application Request Flow
 
-### Request Flow
+1. A user accesses `https://vault.mostafa-medhat.online`.
+2. The public ALB receives the HTTPS request.
+3. AWS WAF evaluates the request against the configured web ACL rules.
+4. The public ALB forwards traffic to the frontend instances.
+5. Nginx serves the frontend and reverse-proxies API requests to the internal ALB.
+6. The internal ALB distributes requests to backend instances.
+7. The backend authenticates the user and processes the request.
+8. The backend retrieves required application secrets using its EC2 IAM role and connects to RDS using TLS when database access is required.
+9. The backend returns the appropriate response to the frontend.
 
-1. A user opens `https://vault.mostafa-medhat.online`.
-2. The internet-facing public Application Load Balancer (ALB) terminates HTTPS on port `443` using the ACM certificate. AWS WAF is associated with this ALB; WAF is a protection layer, not a separate network hop.
-3. The public ALB forwards HTTP traffic on port `8080` to frontend EC2 instances in private frontend subnets.
-4. Nginx serves the UI and proxies API requests to `backend.vault.internal`.
-5. The private Route 53 hosted zone resolves `backend.vault.internal` to the internal ALB.
-6. Frontend EC2 instances communicate with the internal ALB over HTTP port `80`.
-7. The internal ALB forwards HTTP traffic on port `5000` to backend EC2 instances in private backend subnets.
-8. The backend connects to RDS MySQL over TLS on port `3306`. The database parameter group requires secure transport.
-9. RDS runs as a Multi-AZ DB instance deployment. AWS manages the standby in another Availability Zone for failover; it is not a read replica for normal application reads.
+The frontend does not connect directly to the database.
 
-The Regional NAT Gateway provides outbound connectivity for private application subnets. The data subnets have no default internet route. EC2 instances use IAM roles and Systems Manager Session Manager; public EC2 IPs and inbound SSH are not required.
+### Traffic encryption
 
-> **Transport-encryption boundary:** HTTPS is used between the browser and public ALB, and TLS is used between the backend and RDS. The public ALB-to-frontend, frontend-to-internal-ALB, and internal-ALB-to-backend paths currently use HTTP. Private subnets and security groups restrict access, but they do not encrypt those HTTP connections.
+| Connection | Protocol |
+|---|---|
+| User → Public ALB | HTTPS |
+| Public ALB → Frontend | HTTP |
+| Frontend → Internal ALB | HTTP |
+| Internal ALB → Backend | HTTP |
+| Backend → RDS | MySQL over TLS |
 
-### VPC and Subnet Layout
+**Security limitation:** TLS is configured between the user and public ALB, and between the backend and RDS. Internal application traffic uses HTTP. Private networking and security groups restrict access but do not encrypt that traffic.
 
-The project VPC uses CIDR `10.0.0.0/16` and contains eight `/24` subnets across two Availability Zones.
+---
 
-| Subnet tier | Count | Purpose |
-|---|---:|---|
-| Public | 2 | Public ALB and internet-facing routing |
-| Frontend | 2 | Frontend EC2 instances |
-| Backend | 2 | Internal ALB and backend EC2 instances |
-| Data | 2 | RDS database subnet group |
+## Network Architecture and Security Groups
 
-Networking components:
+The VPC uses CIDR `10.0.0.0/16`, with eight `/24` subnets distributed across two Availability Zones.
 
-- An Internet Gateway provides internet connectivity for the public subnets.
-- A **Regional NAT Gateway** provides outbound connectivity for private application subnets.
-- Public, private-application, and data route tables separate routing behavior.
-- Data subnets have no default route to the internet.
-- VPC DNS support and DNS hostnames are enabled.
-- The private Route 53 hosted zone is `vault.internal`, with `backend.vault.internal` pointing to the internal ALB.
-- VPC Flow Logs are not currently enabled.
+| Subnet tier | AZ 1 | AZ 2 | Purpose |
+|---|---|---|---|
+| Public | Public subnet 1 | Public subnet 2 | Public ALB and NAT Gateway |
+| Frontend | Frontend subnet 1 | Frontend subnet 2 | Frontend EC2 instances |
+| Backend | Backend subnet 1 | Backend subnet 2 | Backend EC2 instances |
+| Data | Data subnet 1 | Data subnet 2 | RDS database |
 
-### Security Group Traffic Flow
+### Network access
 
-Security groups use references to adjacent security groups rather than broad internal CIDR rules for application-tier communication.
-
-| Source | Destination | Protocol / port | Purpose |
+| Source | Destination | Port | Purpose |
 |---|---|---:|---|
-| Internet | Public ALB | TCP 443 | Public HTTPS access |
-| Public ALB | Frontend instances | TCP 8080 | Forward web requests |
-| Frontend instances | Internal ALB | TCP 80 | Internal API requests |
-| Internal ALB | Backend instances | TCP 5000 | Forward API requests |
-| Backend instances | RDS | TCP 3306 | MySQL over TLS |
+| Internet | Public ALB | 443 | HTTPS application access |
+| Public ALB | Frontend instances | 8080 | Frontend traffic |
+| Frontend instances | Internal ALB | 80 | Backend API requests |
+| Internal ALB | Backend instances | 5000 | Backend traffic |
+| Backend instances | RDS | 3306 | MySQL over TLS |
 
-The frontend and backend instances also require outbound HTTPS access to AWS services and package/image sources through the Regional NAT Gateway. The database security group accepts inbound MySQL only from the backend security group and has no configured egress rules.
+Additional outbound rules allow required communication with AWS services and external resources through the configured network path.
 
-## Application Overview
+Other network controls:
 
-### Frontend and Backend
+- Frontend and backend instances run in separate private subnets without public IP addresses.
+- RDS runs in dedicated private data subnets and is not publicly accessible.
+- The RDS security group allows MySQL traffic only from the backend security group.
+- Security group ingress and egress rules are managed separately in Terraform.
+- Private instances use NAT for required outbound internet access.
+- Systems Manager Session Manager provides administrative access without exposing SSH to the internet.
 
-**Frontend**
+### DNS configuration
 
-- Nginx serves the web interface.
-- JavaScript sends API requests to the backend.
-- Nginx reverse-proxies API requests to `http://backend.vault.internal`.
-- The frontend does not connect directly to MySQL or retrieve application secrets from Secrets Manager.
+**Public DNS:** `vault.mostafa-medhat.online` is managed through Namecheap and points to the public ALB using a CNAME record.
 
-**Backend**
+**Private DNS:** A Route 53 private hosted zone is configured for `vault.internal`. The frontend reaches the internal ALB using `backend.vault.internal`.
 
-The backend uses Python, Flask, Gunicorn, PyMySQL, bcrypt, `cryptography`/Fernet, and boto3. It handles authentication, session management, vault encryption/decryption, database operations, and retrieval of the required AWS secrets.
+---
 
-### Authentication and Vault Encryption
+## Application Security
 
-SecureVault handles account passwords and user-stored secrets differently because they serve different purposes.
+SecureVault uses different protection mechanisms depending on whether information needs to be recovered.
 
-**1. User Account Passwords — bcrypt Hashing**
+### Account passwords — bcrypt
 
-- When a user registers, the backend hashes the password using **bcrypt** before storing it in MySQL.
-- bcrypt generates a random salt for each password using `bcrypt.gensalt(12)`.
-- The cost factor is set to `12`, making password verification computationally more expensive and helping resist brute-force attacks.
-- The database stores the resulting bcrypt hash, including the salt and cost information. The original password is never stored.
-- During login, the backend retrieves the stored hash and uses `bcrypt.checkpw()` to verify the entered password against it.
-- The password is never decrypted because hashing is a one-way operation.
+- Passwords are hashed before being stored in MySQL; they are never stored in plaintext.
+- bcrypt generates a unique random salt for each password.
+- The application uses a work factor of 12.
+- Authentication uses `bcrypt.checkpw()` to compare the submitted password with the stored hash.
+- Password hashes are one-way and cannot be decrypted to recover the original password.
 
-**2. User-Saved Vault Secrets — Fernet Encryption**
+### Vault secrets — Fernet
 
-Unlike account passwords, vault secrets must be recoverable because users need to retrieve their original values.
+Vault entries must be recoverable when requested by their authenticated owner. The application therefore uses symmetric encryption rather than one-way hashing.
 
-- When a user saves a secret, the backend encrypts it using **Fernet** before inserting it into MySQL.
-- The database stores only the encrypted ciphertext, not the original secret.
-- The Fernet key is stored in AWS Secrets Manager and retrieved by the backend at application startup using its EC2 IAM role.
-- When a user requests a saved secret, the backend first checks that the entry belongs to the authenticated user.
-- The backend then decrypts the stored ciphertext using the Fernet key and returns the original secret.
+The application uses Fernet from the Python `cryptography` library.
+
+- Vault secrets are encrypted before being written to MySQL.
+- The database stores ciphertext rather than the original secret.
+- The backend retrieves the Fernet key from AWS Secrets Manager.
+- The backend verifies that the authenticated user owns the requested record before decrypting it.
+- Only after the ownership check does the backend return the decrypted secret.
 
 Fernet provides authenticated symmetric encryption using AES-128-CBC and HMAC-SHA256.
 
-**Key management:** All backend instances use the same Fernet key so that any healthy instance can decrypt existing vault entries. Losing this key means the encrypted entries cannot be recovered. Key rotation therefore requires a migration plan that preserves access to existing encrypted records.
+**Important:** The encryption key is essential for recovering stored entries. If the key is permanently lost without a usable backup, the encrypted records cannot be recovered.
 
-**The key distinction:**
+### Session security
 
-- Account passwords are hashed because the application only needs to verify them.
-- Vault secrets are encrypted because the application must be able to recover and display their original values.
+Flask uses a separate secret key to sign session cookies.
 
-### Application Secrets
-
-The application secret in AWS Secrets Manager contains two application keys:
-
-| Secret value | Purpose |
+| Key | Purpose |
 |---|---|
-| `fernet_key` | Encrypts and decrypts user-saved vault entries |
-| `session_key` | Signs Flask session cookies |
+| Fernet key | Encrypts and decrypts vault secrets |
+| Flask session key | Signs Flask session cookies |
 
-Terraform generates the application keys and creates the application secret. The backend retrieves the values at startup using its EC2 instance role. Backend instances use the same application keys so that any healthy backend instance can decrypt existing entries and validate sessions.
+Both keys are stored securely and are not hardcoded into application source code.
 
-RDS separately manages its master password and stores the database credentials in Secrets Manager. The backend role can retrieve the application secret and RDS-managed database secret; the frontend role cannot retrieve application secrets.
+---
 
-> Secrets Manager stores the application secret values. AWS KMS provides the service-side encryption at rest for Secrets Manager secret values using the AWS-managed key by default. The Fernet key is an application encryption key, not a KMS key.
+## Container Security
 
-## Infrastructure and Deployment
+The frontend and backend run in separate Docker containers. Both use hardened runtime configurations to reduce the attack surface.
 
-### Compute and Auto Scaling
+### Frontend
 
-The frontend and backend each have a separate EC2 Launch Template and Auto Scaling Group (ASG). Both groups span two Availability Zones.
+The frontend uses Nginx and a multi-stage Docker build:
 
-| ASG setting | Value |
+- The build stage uses the development variant of the Nginx image to render the Nginx configuration from a template.
+- The final runtime stage uses the standard hardened DHI Nginx image.
+- Build-time tools are excluded from the final runtime image.
+- The final container runs as non-root user `65532`.
+- It uses port `8080` and does not include a conventional shell or package manager.
+
+### Backend
+
+The backend uses a multi-stage Docker build with a Distroless runtime image. The final image contains the application and required runtime dependencies without unnecessary operating-system tools.
+
+### Runtime hardening
+
+Both containers use:
+
+- Non-root execution.
+- Read-only root filesystem.
+- Restricted writable `/tmp` directory.
+- All Linux capabilities dropped.
+- Privilege escalation disabled.
+- Memory and PID limits.
+
+### Image security and logging
+
+Amazon ECR stores frontend and backend images in separate repositories:
+
+- `vault-frontend`
+- `vault-backend`
+
+The repositories use immutable image tags and Enhanced Scanning on push, backed by Amazon Inspector. Trivy is also used to scan container images for vulnerabilities. Findings must be reviewed and addressed based on severity and applicability.
+
+Docker uses the `json-file` logging driver with rotation:
+
+| Setting | Value |
 |---|---:|
-| Minimum capacity | 2 instances |
-| Desired capacity | 2 instances |
-| Maximum capacity | 4 instances |
+| Maximum log file size | 10 MB |
+| Maximum number of files | 3 |
 
-The ASGs use CPU target tracking, Elastic Load Balancing health checks, and rolling instance refresh configuration. The EC2 user-data scripts install/start Docker, authenticate to ECR using the instance role, pull the configured image, and start the container.
+This limits local container log storage to approximately 30 MB per container.
 
-Instance configuration includes:
+---
 
-- Encrypted `gp3` root EBS volumes.
-- IMDSv2 required.
-- Metadata hop limit 1 for frontend instances and 2 for backend instances. The backend container needs access to instance-role credentials to retrieve its required secrets.
-- No public EC2 IP addresses and no inbound SSH rule.
-- **EC2 Detailed Monitoring:** Enabled on both frontend and backend Launch Templates, publishing EC2 metrics to CloudWatch at 1-minute intervals instead of the default 5-minute intervals. This provides more frequent metric data to the CPU-based Auto Scaling policies, allowing them to detect workload changes sooner and potentially improve scaling responsiveness.
+## AWS Infrastructure
 
-### Load Balancers
+### Application Load Balancers
 
 **Public ALB**
 
-- Internet-facing and deployed in the two public subnets.
-- HTTPS listener on port `443` using the ACM certificate.
-- TLS 1.3/TLS 1.2 security policy.
-- Forwards HTTP to frontend targets on port `8080`.
-- Frontend health check path: `/healthz` (HTTP 200 expected).
+- Internet-facing, with an HTTPS listener on port `443`.
+- Uses an ACM certificate and a TLS policy supporting TLS 1.2 and TLS 1.3.
+- Forwards traffic to the frontend target group on port `8080`.
+- Drops invalid HTTP header fields.
+- Sends access logs to S3.
 
 **Internal ALB**
 
-- Internal/private ALB deployed in backend subnets.
-- HTTP listener on port `80`.
-- Forwards HTTP to backend targets on port `5000`.
-- Backend health check path: `/api/health` (HTTP 200 expected).
+- Internal-facing, with an HTTP listener on port `80`.
+- Forwards traffic to the backend target group on port `5000`.
+- Drops invalid HTTP header fields.
+- Sends access logs to S3.
 
-Both ALBs are configured to drop invalid HTTP header fields. Both send access logs to the manually created S3 bucket `depi-alb-logs`, using the `public-alb` and `internal-alb` prefixes respectively.
+ALB access logs are stored in the manually provisioned `depi-alb-logs` S3 bucket, using separate prefixes: `public-alb` and `internal-alb`.
 
-There is currently **no HTTP port 80 listener on the public ALB**, so HTTP-to-HTTPS redirection is not configured.
+### AWS WAF
 
-### Container Image Deployment
+AWS WAF is associated with the public ALB. Its web ACL includes:
 
-The ECR repositories `vault-frontend` and `vault-backend` are created manually and use immutable image tags. Images are built and pushed outside Terraform. ECR Enhanced Scanning on push is also enabled manually for both repositories and is backed by Amazon Inspector.
-
-The EC2 user-data scripts pull the image references supplied by the Terraform configuration. To deploy a new image version:
-
-1. Build the updated frontend and/or backend Docker image.
-2. Authenticate Docker to ECR and push the image with a **new tag** (existing tags are immutable).
-3. Update the corresponding image tag in the Terraform root configuration.
-4. Run `terraform plan` and review the Launch Template/user-data changes.
-5. Run `terraform apply` to publish the updated Launch Template configuration.
-6. Refresh the corresponding ASG so replacement EC2 instances start with user data that pulls the new image.
-7. Verify the replacement instances and their ALB target health before considering the deployment complete.
-
-Uploading an image to ECR alone does not update existing EC2 instances, create a Launch Template version, or start an ASG refresh. Refresh only the tier whose image reference changed.
-
-## Security Controls
-
-### Network Isolation
-
-- Frontend and backend EC2 instances run in private subnets.
-- The internal ALB is private.
-- RDS is not publicly accessible and resides in private data subnets.
-- Security groups allow only the required tier-to-tier traffic shown in [Security Group Traffic Flow](#security-group-traffic-flow).
-- Data subnets have no default internet route.
-
-### IAM and Instance Access
-
-Separate IAM roles and instance profiles are configured for frontend and backend EC2 instances.
-
-**Both roles:**
-
-- Include `AmazonSSMManagedInstanceCore` for Systems Manager Session Manager access.
-- Have ECR permissions required to authenticate and pull their respective image.
-- Use repository-scoped image-pull permissions. `ecr:GetAuthorizationToken` uses Resource `*` as required by the ECR API.
-
-**Backend role only:**
-
-- Can retrieve the specific application secret and RDS-managed database secret.
-
-**Frontend role:**
-
-- Cannot retrieve application or database secrets.
-
-No static AWS access keys are stored in application images or user-data scripts. EC2 uses temporary credentials from its instance profile. The operator still needs AWS credentials to run Terraform and to build/push ECR images.
-
-Administrative access is through Systems Manager Session Manager. SSH is not used: there are no public EC2 IPs and no inbound TCP port `22` rule.
-
-### Container Hardening
-
-Both containers are started with runtime restrictions configured through EC2 user data:
-
-- Read-only root filesystem.
-- Restricted temporary `/tmp` filesystem.
-- All Linux capabilities dropped.
-- Privilege escalation disabled.
-- Process and memory limits.
-- Docker `json-file` log rotation with `max-size=10m` and `max-file=3` (approximately 30 MB retained per container).
-
-The backend uses a Distroless runtime image and runs as a non-root user. The frontend uses a hardened Nginx image.
-
-### AWS WAF and Image Scanning
-
-A Regional AWS WAF Web ACL is associated with the public ALB. It includes:
-
-- AWS Managed Common Rule Set.
-- AWS Managed Known Bad Inputs rule group.
-- Amazon IP Reputation List managed rule group.
-- A rate-based rule aggregated by source IP that blocks requests above 1,000 requests in a 300-second evaluation window.
-
-The rate-based rule is general IP-based protection. It is **not** scoped specifically to the login endpoint and is not per-account throttling.
-
-ECR Enhanced Scanning on push is enabled manually for both repositories and is backed by Amazon Inspector. Trivy image scans have also been performed; findings requiring review/remediation remain. Do not describe all findings as fixed unless you have evidence that they were remediated.
-
-AWS Shield Standard is automatically included by AWS; it was not separately provisioned as a project resource.
-
-### Encryption
-
-| Layer / service | Current protection |
+| Rule | Purpose |
 |---|---|
-| User vault entries | Application-level Fernet encryption before database storage |
-| Browser to public ALB | HTTPS using ACM certificate and ALB TLS policy |
-| Backend to RDS | TLS with RDS CA verification; RDS requires secure transport |
-| RDS storage | Encryption at rest using the AWS-managed RDS KMS key by default; no custom KMS key ID is specified |
-| EC2 root volumes | Encrypted `gp3` EBS volumes |
-| S3 buckets | Default SSE-S3 encryption, not SSE-KMS |
-| Secrets Manager | Secret values encrypted at rest using the AWS-managed key by default |
+| AWS Managed Common Rule Set | Common web application attack patterns |
+| AWS Managed Known Bad Inputs | Known malicious request patterns |
+| AWS Managed Amazon IP Reputation List | IP addresses associated with malicious activity |
+| Rate-based rule | Excessive requests from a source IP |
 
-KMS encryption at rest and TLS encryption in transit are different controls. KMS does not encrypt the HTTP connections between the load balancers and application tiers.
+The rate-based rule blocks a source IP exceeding **100 requests within 300 seconds**.
+
+This provides general source-IP-based rate protection. It is not dedicated per-account or login-endpoint-specific rate limiting.
+
+### EC2 and Auto Scaling
+
+| Setting | Configuration |
+|---|---|
+| Minimum capacity | 2 instances per tier |
+| Desired capacity | 2 instances per tier |
+| Maximum capacity | 4 instances per tier |
+| CPU target tracking | 50% |
+| Instance warm-up | 300 seconds |
+| Instance refresh | Rolling |
+
+Launch templates configure:
+
+- Private subnets and no public IP addresses.
+- Encrypted GP3 root EBS volumes.
+- IMDSv2 required.
+- EC2 Detailed Monitoring.
+- Separate IAM instance profiles for frontend and backend.
+
+IMDSv2 hop limits:
+
+| Tier | Hop limit |
+|---|---:|
+| Frontend | 1 |
+| Backend | 2 |
+
+The backend uses hop limit 2 because its application container needs to retrieve AWS credentials through the EC2 instance role.
+
+Detailed Monitoring publishes EC2 metrics at one-minute intervals rather than the five-minute Basic Monitoring interval.
+
+### Amazon RDS
+
+| Setting | Configuration |
+|---|---|
+| Engine | MySQL 8.4 |
+| Deployment | Multi-AZ |
+| Public access | Disabled |
+| Network | Private data subnets |
+| Port | 3306 |
+| Storage encryption | Enabled |
+| Secure transport | Required |
+| Automated backups | 1 day |
+
+The RDS parameter group requires secure transport using `require_secure_transport = 1`.
+
+The backend connects to RDS using TLS and verifies the database server certificate using the trusted RDS CA certificate.
+
+RDS error and slow query logs are exported to CloudWatch Logs with 30-day retention. The slow query threshold is 2 seconds.
+
+### Amazon S3
+
+S3 supports:
+
+- Terraform remote state.
+- ALB access logs.
+- CloudTrail logs.
+
+The configured buckets use server-side encryption with Amazon S3-managed encryption keys (SSE-S3). The Terraform state bucket also uses versioning and native S3 state locking.
+
+---
+
+## Identity and Secrets Management
+
+### IAM roles
+
+SecureVault uses separate IAM roles for frontend and backend EC2 instances. This prevents the frontend tier from automatically receiving backend application-secret permissions.
+
+Both roles include:
+
+- `AmazonSSMManagedInstanceCore` for Systems Manager access.
+- ECR permissions required to authenticate and pull container images.
+
+ECR repository access is scoped to the appropriate repository. `ecr:GetAuthorizationToken` requires the `*` resource.
+
+The backend role additionally allows access to:
+
+- The application secret containing the Fernet and Flask session keys.
+- The RDS-managed database credentials secret.
+
+The frontend role cannot retrieve these secrets.
+
+EC2 instances use IAM instance profiles and temporary credentials. No long-lived AWS access keys are stored in application source code, Docker images, or user data scripts.
+
+### Secrets Manager
+
+The application secret contains the Fernet encryption key and Flask session signing key. The backend retrieves it using its EC2 IAM role. Both backend instances use the same Fernet key so that entries encrypted by one instance can be decrypted by the other.
+
+RDS manages its master database password through AWS Secrets Manager. The backend instance role has permission to retrieve the required database secret.
+
+**Current limitation:** The application currently uses RDS master credentials for database access. A separate least-privilege MySQL application user is a planned improvement.
+
+### Planned Fernet key rotation
+
+Key rotation requires a migration strategy because existing vault entries are encrypted using the original key.
+
+The planned approach uses `MultiFernet`:
+
+1. Introduce a new Fernet key.
+2. Configure `MultiFernet` with the new key first and the old key second.
+3. Encrypt new entries using the new key.
+4. Continue decrypting existing entries using either configured key.
+5. Gradually re-encrypt existing database records using the new key.
+6. Remove the old key only after confirming migration is complete.
+
+`MultiFernet` does not automatically migrate database records; this requires an application-level migration process.
+
+---
 
 ## Logging, Monitoring, and Threat Detection
 
-### ALB Access Logs
+### CloudWatch alarms
 
-Both ALBs deliver access logs to the manually created private S3 bucket `depi-alb-logs`:
+The project currently configures five CloudWatch alarms:
 
-- `public-alb/` — public ALB logs.
-- `internal-alb/` — internal ALB logs.
+| Alarm | Metric | Period | Evaluation | Threshold |
+|---|---|---:|---:|---|
+| Public ALB unhealthy targets | `UnHealthyHostCount` | 60 sec | 1 | >= 1 |
+| Internal ALB unhealthy targets | `UnHealthyHostCount` | 60 sec | 1 | >= 1 |
+| Public ALB 5xx errors | `HTTPCode_ELB_5XX_Count` | 300 sec | 1 | >= 5 |
+| RDS CPU utilization | `CPUUtilization` | 300 sec | 2 | >= 80% |
+| RDS free storage | `FreeStorageSpace` | 300 sec | 2 | <= 2 GiB |
 
-The bucket and its log-delivery policy are configured manually. Terraform configures both ALBs to deliver logs to the bucket and prefixes.
+All five alarms use `notBreaching` for missing-data treatment.
 
-### CloudTrail
+The unhealthy-target alarms use one-minute periods. The other alarms use five-minute periods. Alarm settings do not guarantee an exact reaction time because metric publication and CloudWatch evaluation delays can affect state changes.
 
-The Terraform-managed CloudTrail trail is configured for:
+Frontend and backend Auto Scaling Groups use CPU target tracking at 50%. Auto Scaling manages the associated target-tracking alarms.
 
-- Multi-region activity.
-- Global service events.
-- All management read and write events.
-- Log file integrity validation.
+### Logs and threat detection
 
-The trail delivers logs to the manually created private S3 bucket `depi-cloudtrail`. CloudTrail records AWS account/API management activity; it does not record application-level user actions inside SecureVault.
-
-### GuardDuty
-
-Amazon GuardDuty is enabled through Terraform using an `aws_guardduty_detector` resource in the project region. It provides threat detection for supported AWS activity and data sources.
-
-### CloudWatch Alarms and RDS Logs
-
-Five CloudWatch metric alarms are configured:
-
-| Alarm | Threshold | Evaluation |
-|---|---|---|
-| Public ALB unhealthy targets | At least 1 unhealthy target | 2 evaluation periods |
-| Internal ALB unhealthy targets | At least 1 unhealthy target | 2 evaluation periods |
-| Public ALB ELB-generated 5xx errors | At least 5 errors in a 5-minute period | 1 evaluation period |
-| RDS CPU utilization | At least 80% | 2 evaluation periods |
-| RDS free storage | At or below 2 GiB | 2 evaluation periods |
-
-Missing metric data is treated as `notBreaching`. The alarms currently change state only; **SNS/email notifications are not configured**.
-
-RDS error and slow-query logs are exported to CloudWatch Logs with 30-day retention. Slow-query logging is enabled with a 2-second threshold.
-
-## Terraform Structure
-
-The Terraform configuration is located in `terraform/`.
-
-```text
-terraform/
-├── backend.tf
-├── provider.tf
-├── main.tf
-├── outputs.tf
-├── cloudtrail.tf
-├── cloudwatch-alarms.tf
-├── guardduty.tf
-├── modules/
-│   ├── alb/
-│   ├── asg/
-│   ├── iam/
-│   ├── networking/
-│   ├── rds/
-│   ├── route53-private-zone/
-│   ├── secrets-manager/
-│   ├── security-groups/
-│   └── waf/
-└── templates/
-    ├── backend_user_data.sh.tftpl
-    └── frontend_user_data.sh.tftpl
-```
-
-The root module connects the reusable modules and contains the fixed project configuration in `main.tf`.
-
-### Terraform requirements
-
-| Component | Version |
-|---|---:|
-| Terraform | `1.17.1` |
-| AWS provider | `6.71.0` |
-| Random provider | `3.9.1` |
-
-The project uses an S3 remote backend with native S3 lockfile support (`use_lockfile = true`). The backend bucket must exist before `terraform init`.
-
-### Modules
-
-| Module | Responsibility |
+| Service | Configuration |
 |---|---|
-| `alb` | Public and internal Application Load Balancers, listeners, target groups, and health checks |
-| `asg` | EC2 Launch Templates and Auto Scaling Groups |
-| `iam` | EC2 roles, instance profiles, and scoped policies |
-| `networking` | VPC, subnets, gateways, and route tables |
-| `rds` | MySQL DB instance, subnet group, parameter group, and log groups |
-| `route53-private-zone` | Private hosted zone and backend alias record |
-| `secrets-manager` | Application secret containing generated Fernet and session keys |
-| `security-groups` | Tier-specific security groups and rules |
-| `waf` | Regional Web ACL and managed/rate-based rules |
+| CloudWatch Logs | RDS error and slow query logs, 30-day retention |
+| ALB access logs | S3 storage |
+| CloudTrail | Multi-Region trail, management read/write events, global service events, log file integrity validation |
+| GuardDuty | Enabled for threat detection |
+| Shield Standard | Automatically included with supported AWS services such as Elastic Load Balancing |
 
-The root configuration also defines CloudTrail, five CloudWatch alarms, and the GuardDuty detector.
+CloudTrail logs are stored in the manually provisioned `depi-cloudtrail` S3 bucket.
 
-### Pre-commit checks
+**Monitoring limitations:** CloudWatch Agent for EC2 memory and disk metrics, VPC Flow Logs, and SNS/email alarm notifications are not currently configured.
 
-The repository includes pre-commit configuration for Terraform formatting and validation, TFLint, Terraform documentation generation, file hygiene, private-key/AWS credential detection, Gitleaks, and KICS. Confirm that each check has actually been run before claiming it passed.
+---
 
-## Prerequisites
+## Terraform and Remote State
 
-Install and configure:
+The infrastructure is managed using Terraform and organized into reusable modules.
 
-- Terraform `1.17.1`.
-- AWS CLI.
-- Docker.
-- Git.
-- An AWS account and permissions to create the required resources.
-- The manually managed S3 buckets and ECR repositories listed below.
-- An ACM certificate for `vault.mostafa-medhat.online` in `us-east-2`.
-- A registered domain and access to its public DNS configuration.
+| Component | Version / Configuration |
+|---|---|
+| Terraform | 1.17.1 |
+| AWS Provider | 6.71.0 |
+| Random Provider | 3.9.1 |
+| AWS Region | `us-east-2` |
 
-The Terraform provider and the ACM certificate use `us-east-2`.
+The root configuration uses reusable modules for networking, security, compute, load balancing, databases, and supporting AWS services.
 
-Configure AWS CLI credentials using an appropriate profile or environment credentials, then verify the identity:
+### Remote state
+
+Terraform state is stored in the S3 bucket `depi-terraform-backend`.
+
+The backend configuration uses:
+
+- SSE-S3 encryption.
+- S3 versioning.
+- Native S3 state locking.
+
+A lifecycle policy retains the 10 most recent noncurrent object versions and deletes older noncurrent versions after 30 days. It does not automatically expire the current state object.
+
+---
+
+## Prerequisites and Deployment
+
+### Prerequisites
+
+- AWS account with permissions to create the required infrastructure.
+- AWS CLI installed and configured.
+- Terraform 1.17.1.
+- Docker and Git installed.
+- Access to the required domain DNS settings.
+- ACM certificate issued for `vault.mostafa-medhat.online` in the public ALB's AWS Region.
+- Application source code and Docker build files.
+
+**Cost consideration:** NAT Gateways, Application Load Balancers, EC2 instances, and Multi-AZ RDS can generate ongoing AWS charges. Review estimated costs before deployment.
+
+### Deployment workflow
+
+**1. Clone the repository**
 
 ```bash
+git clone https://github.com/mostafamedhat1983/secure-aws-three-tier-architecture.git
+cd secure-aws-three-tier-architecture
+```
+
+**2. Configure AWS credentials and verify the active identity**
+
+```bash
+aws configure
 aws sts get-caller-identity
 ```
 
-## Resources Managed Outside Terraform
+**3. Initialize Terraform**
 
-The project is not deployed exclusively through Terraform. The following resources are created or configured manually; Terraform references them or configures dependent services to use them.
-
-| Resource | Name | Manual work | Terraform relationship |
-|---|---|---|---|
-| S3 bucket | `depi-terraform-backend` | Create private bucket, enable SSE-S3 and versioning, configure lifecycle rule | Terraform S3 backend references it; bucket/settings are not created by the project configuration |
-| S3 bucket | `depi-alb-logs` | Create private bucket and ALB log-delivery bucket policy; enable SSE-S3 | Terraform configures both ALBs to deliver logs using separate prefixes |
-| S3 bucket | `depi-cloudtrail` | Create private bucket and CloudTrail bucket policy; enable SSE-S3 | Terraform creates/configures the CloudTrail trail |
-| ECR repository | `vault-frontend` | Create repository, enable immutable tags and Enhanced Scanning on push; build and push images | Terraform looks up the repository and references it in frontend user data/IAM |
-| ECR repository | `vault-backend` | Create repository, enable immutable tags and Enhanced Scanning on push; build and push images | Terraform looks up the repository and references it in backend user data/IAM |
-| ACM certificate | `vault.mostafa-medhat.online` | Request and validate certificate in `us-east-2` | Terraform attaches its ARN to the public ALB HTTPS listener |
-| Public domain/DNS | Namecheap | Register/manage domain and create public CNAME | Public DNS points to the Terraform-created public ALB |
-
-### S3 bucket details
-
-All three buckets are private and use default SSE-S3 encryption.
-
-**`depi-terraform-backend`**
-
-- Stores Terraform state at `tf-state/terraform.tfstate`.
-- Versioning is enabled.
-- Native S3 state locking is enabled with `use_lockfile = true`.
-- The `terraform-backend-lifecycle` rule retains the 10 newest noncurrent versions and deletes other noncurrent versions after 30 days.
-- Current state object versions have no expiration action.
-
-**`depi-alb-logs`**
-
-- Requires the ALB log-delivery bucket policy.
-- Receives public and internal ALB logs under separate prefixes: `public-alb` and `internal-alb`.
-
-**`depi-cloudtrail`**
-
-- Requires the CloudTrail bucket policy.
-- Receives logs from the Terraform-managed multi-region trail.
-
-### ECR repositories
-
-Create `vault-frontend` and `vault-backend` manually. Enable immutable image tags and Enhanced Scanning on push for both repositories. Enhanced Scanning is backed by Amazon Inspector. Publish a new tag for each image update; an existing immutable tag cannot be overwritten.
-
-### ACM certificate and public DNS
-
-Request and validate an ACM certificate for `vault.mostafa-medhat.online` in `us-east-2`. After Terraform creates the public ALB, create or update the Namecheap DNS record:
-
-| Type | Host | Value |
-|---|---|---|
-| CNAME | `vault` | Public ALB DNS name from Terraform output |
-
-The private hosted zone `vault.internal` and `backend.vault.internal` alias are Terraform-managed.
-
-## Build and Deploy
-
-The manual prerequisites above must exist before the first Terraform deployment.
-
-### 1. Build and push the application images
-
-Authenticate Docker to ECR (replace the account ID):
+Run from the Terraform root directory:
 
 ```bash
-aws ecr get-login-password --region us-east-2 \
-  | docker login --username AWS --password-stdin <ACCOUNT_ID>.dkr.ecr.us-east-2.amazonaws.com
-```
-
-Build the frontend and backend images using the Dockerfiles and build contexts in the application source. The frontend image must be built with the internal backend URL `http://backend.vault.internal` and the VPC DNS resolver build argument, as shown by the Terraform output `frontend_image_build_command`.
-
-Push the images using the repository names and image tags configured in the Terraform root module:
-
-```bash
-docker push <ACCOUNT_ID>.dkr.ecr.us-east-2.amazonaws.com/vault-frontend:<IMAGE_TAG>
-docker push <ACCOUNT_ID>.dkr.ecr.us-east-2.amazonaws.com/vault-backend:<IMAGE_TAG>
-```
-
-Because tags are immutable, use a new tag for every updated image. Update the corresponding image reference in the Terraform root configuration before applying.
-
-### 2. Initialize Terraform
-
-From the repository root:
-
-```bash
-cd terraform
 terraform init
 ```
 
-Terraform connects to the existing S3 backend and initializes the providers and modules.
-
-### 3. Review and apply
+**4. Review and deploy**
 
 ```bash
 terraform plan
 terraform apply
 ```
 
-Review the plan before confirming the apply. The ASGs are configured with minimum 2, desired 2, and maximum 4 instances across two Availability Zones.
+Review the plan before confirming deployment.
 
-### 4. Review outputs
+**5. Build and push container images**
+
+Build the frontend and backend images using their respective Dockerfiles. Authenticate Docker to ECR:
 
 ```bash
-terraform output
+aws ecr get-login-password --region us-east-2 | docker login --username AWS --password-stdin <AWS_ACCOUNT_ID>.dkr.ecr.us-east-2.amazonaws.com
 ```
 
-Useful outputs include:
+Tag and push the images to their respective Terraform-managed repositories.
 
-- `application_url`
-- `public_alb_dns_name`
-- `internal_alb_dns_name`
-- `backend_dns_name`
-- `rds_address`
-- `asg_names`
-- `frontend_image` and `backend_image`
-- `app_secret_arn` and `rds_master_secret_arn`
-- `vpc_id`, `subnet_ids`, and `security_group_ids`
+ECR tags are immutable, so use a new tag for each image release.
 
-Create or update the Namecheap CNAME using `public_alb_dns_name` if it is not already configured.
+**6. Deploy application updates**
 
-### 5. Verify the deployment
+After pushing a new image, the relevant EC2 instances must be refreshed or replaced to run the updated image. Frontend and backend are deployed independently through their Auto Scaling Groups.
 
-Check both ASGs, both ALB target groups, application access, backend secret retrieval, backend-to-RDS TLS connectivity, private DNS resolution, CloudTrail delivery, GuardDuty status, WAF association, and CloudWatch metric/alarm behavior. Treat these as verification steps; do not assume success just because `terraform apply` completed.
-
-## Application Access and Operations
-
-The public application URL is:
+**7. Access the application**
 
 `https://vault.mostafa-medhat.online`
 
-Use AWS Systems Manager Session Manager for administrative access to EC2 instances. No SSH key, public EC2 IP, or inbound port 22 rule is required.
+---
 
-### Updating an application image
+## Validation
 
-An ECR push alone does not update running containers. The EC2 user-data scripts pull the image reference configured in the Launch Template when an instance starts.
+After deployment, verify the following:
 
-For an image update, push a new immutable tag, update the relevant image reference in Terraform, run `terraform plan` and `terraform apply`, then start an Instance Refresh for the corresponding ASG. Refresh only the frontend ASG when only the frontend image changed, and only the backend ASG when only the backend image changed. Confirm new instances become healthy in the relevant target group.
+- [ ] Public ALB accepts HTTPS on port 443 and uses the ACM certificate.
+- [ ] Both ALBs forward traffic to their intended target groups and targets are healthy.
+- [ ] Frontend/backend instances have no public IP addresses; RDS is not publicly accessible.
+- [ ] Private DNS resolves `backend.vault.internal`.
+- [ ] Frontend and backend use separate IAM roles; frontend cannot retrieve backend application secrets.
+- [ ] EC2 instances use IMDSv2 and Session Manager works without public SSH exposure.
+- [ ] Account passwords are stored as bcrypt hashes and vault secrets are encrypted before database storage.
+- [ ] Record ownership is checked before vault secrets are decrypted.
+- [ ] Backend-to-RDS connections use TLS and verify the RDS server certificate.
+- [ ] Containers run as non-root with read-only root filesystems, dropped capabilities, and resource limits.
+- [ ] ECR image scanning and immutable tags are enabled.
+- [ ] CloudWatch alarms, ALB access logs, RDS logs, CloudTrail, GuardDuty, and WAF are configured.
 
-## Validation Checklist
+---
 
-Use this checklist to record actual test evidence. It is not a claim that every test has already been completed.
+## Resources Created Manually
 
-- [ ] Both ASGs have the expected instances and both target groups report healthy targets.
-- [ ] The public application is accessible through HTTPS.
-- [ ] The internal ALB and backend are not publicly accessible.
-- [ ] The database is not publicly accessible; only the backend security group can connect on TCP 3306.
-- [ ] Frontend cannot retrieve Secrets Manager secrets; backend can retrieve only the required secret ARNs.
-- [ ] Session Manager works and SSH is unavailable.
-- [ ] IMDSv2 is required and the configured hop limits are in effect.
-- [ ] RDS connections use TLS and certificate verification.
-- [ ] WAF managed rules and the general IP-based rate rule behave as expected.
-- [ ] ALB access logs and CloudTrail logs are delivered to their S3 buckets.
-- [ ] GuardDuty is enabled in the project region.
-- [ ] CloudWatch alarms receive metrics and transition as expected.
-- [ ] ASG replacement and target recovery have been tested.
-- [ ] RDS backup restoration and Multi-AZ failover behavior have been tested and documented.
-- [ ] Unit, integration, end-to-end, security, and performance testing has been performed where applicable.
+Some supporting resources are provisioned outside Terraform.
 
-Retain evidence such as CLI output, screenshots, alarm history, WAF test results, and test reports. Do not mark a checkbox complete without evidence.
+| Resource | Purpose |
+|---|---|
+| `depi-alb-logs` S3 bucket | ALB access logs |
+| `depi-cloudtrail` S3 bucket | CloudTrail logs |
+| ACM certificate | HTTPS for the public ALB |
+| Namecheap DNS record | Public application domain |
+
+The ECR repositories are managed through Terraform. The manually created S3 buckets use SSE-S3 encryption and have the required service policies and permissions.
+
+---
 
 ## Destroying the Infrastructure
 
-From the `terraform/` directory:
+To remove Terraform-managed infrastructure:
 
 ```bash
 terraform destroy
 ```
 
-Review the destruction plan before confirming.
+Review the planned destruction before confirming.
 
-Terraform-managed resources include the VPC and networking components, security groups, ALBs, ASGs and EC2 instances, RDS resources, private Route 53 zone/record, application secret, WAF Web ACL, CloudTrail trail, GuardDuty detector, CloudWatch alarms, and associated managed log groups.
+**Important database warning:** The current RDS configuration uses `skip_final_snapshot = true`. Destroying the database does not create a final snapshot automatically, and database data can be permanently lost. Take any required backups first.
 
-The following manually managed resources remain after `terraform destroy`:
+Resources created manually outside Terraform, including the supporting S3 buckets, ACM certificate, and Namecheap DNS record, may need to be managed separately.
 
-- `depi-terraform-backend` and its Terraform state.
-- `depi-alb-logs` and its stored access logs.
-- `depi-cloudtrail` and its stored CloudTrail logs.
-- `vault-frontend` and `vault-backend` ECR repositories and images.
-- ACM certificate.
-- Namecheap domain and public DNS configuration.
+---
 
-S3 bucket contents and ECR images remain unless deleted manually. Keep the Terraform backend bucket available; do not delete it as part of an application teardown.
+## Planned Improvements
 
-**Database warning:** The current RDS configuration uses `skip_final_snapshot = true`. Destroying the RDS instance therefore does not create a final snapshot, and database data will be lost.
+### Application security
 
-**Secrets Manager warning:** The application secret uses a configured recovery window. A secret scheduled for deletion may need to be restored or permanently deleted before a new secret with the same name can be created. Check the actual `recovery_window_in_days` value in the current Terraform configuration before relying on a specific deletion period.
+- Implement safe Fernet key rotation using `MultiFernet` and a database migration process.
+- Create a dedicated least-privilege MySQL application user.
+- Review and improve CSRF protection.
+- Review application session and database credential rotation.
 
-## Current Limitations and Future Work
+### Infrastructure and monitoring
 
-The project implements a secured three-tier AWS architecture, but the following improvements or validation tasks remain outstanding:
+- Enable VPC Flow Logs.
+- Deploy CloudWatch Agent for EC2 memory and disk metrics.
+- Configure SNS or email notifications for CloudWatch alarms.
+- Perform an RDS backup restoration test.
+- Evaluate AWS Config, Security Hub, and VPC endpoints.
 
-- Internal application traffic between the public ALB/frontend and frontend/internal ALB/backend paths currently uses HTTP rather than TLS.
-- The public ALB does not currently have an HTTP port 80 listener for redirecting requests to HTTPS.
-- VPC Flow Logs are not enabled.
-- The current WAF rate-based rule is general source-IP protection, not login-endpoint-specific or per-account throttling.
-- CSRF protection should be reviewed and implemented as appropriate.
-- The application currently uses the RDS-managed master credentials; a dedicated least-privilege MySQL application user is a future improvement.
-- A rotation process is needed for database credentials, application keys, and the Fernet key. Fernet rotation requires a migration plan for existing encrypted records.
-- Trivy findings require review and remediation; the backend base image/runtime should be reviewed and upgraded.
-- CloudWatch alarms do not currently publish to SNS or send email notifications.
-- **CloudWatch Agent for OS-Level Monitoring:** Evaluate installing and configuring the Amazon CloudWatch Agent on frontend and backend EC2 instances to collect additional operating-system metrics, including memory utilization, filesystem usage, and swap utilization. These metrics would provide better visibility into instance resource consumption and help identify memory pressure. Monitor the agent's resource overhead before considering any instance-type upgrades.
-- Formal unit, integration, end-to-end, security, resilience, and performance testing needs documented evidence.
-- An RDS backup restore exercise and disaster-recovery procedure need to be performed and documented.
-- AWS Security Hub CSPM and AWS Config may be evaluated.
-- VPC endpoints may be evaluated for supported AWS services where they make sense for the design.
+### CI/CD and testing
 
-The current network design uses a **Regional NAT Gateway**. A separate NAT Gateway per Availability Zone is not listed as a required improvement for this architecture.
+- Add GitHub Actions for Terraform formatting, validation, and infrastructure security checks.
+- Integrate Trivy scanning into the image build workflow and add vulnerability deployment gates.
+- Add application unit, integration, and end-to-end tests.
+- Perform security, resilience, and performance testing.
+- Test instance replacement, Availability Zone failures, database failover, and recovery.
 
-## License
+### Load balancer
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE).
+- Add HTTP-to-HTTPS redirection on the public ALB.
