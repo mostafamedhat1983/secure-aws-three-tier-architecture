@@ -1,4 +1,4 @@
-<img width="2048" height="768" alt="image" src="https://github.com/user-attachments/assets/0d6dc9c4-2cf9-4856-a333-3085f65208bf" />
+<img width="1695" height="624" alt="image" src="https://github.com/user-attachments/assets/a1bc827b-cc26-41b1-9204-660e4c51b524" />
 
 # SecureVault — Secure AWS Three-Tier Architecture
 
