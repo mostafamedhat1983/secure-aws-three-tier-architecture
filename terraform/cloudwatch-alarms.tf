@@ -29,9 +29,9 @@ resource "aws_cloudwatch_metric_alarm" "public_alb_unhealthy_targets" {
   namespace   = "AWS/ApplicationELB"
   metric_name = "UnHealthyHostCount"
   statistic   = "Maximum"
-  period      = 300
+  period      = 60
 
-  evaluation_periods  = 2
+  evaluation_periods  = 1
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
 
@@ -51,9 +51,9 @@ resource "aws_cloudwatch_metric_alarm" "internal_alb_unhealthy_targets" {
   namespace   = "AWS/ApplicationELB"
   metric_name = "UnHealthyHostCount"
   statistic   = "Maximum"
-  period      = 300
+  period      = 60
 
-  evaluation_periods  = 2
+  evaluation_periods  = 1
   threshold           = 1
   comparison_operator = "GreaterThanOrEqualToThreshold"
 
