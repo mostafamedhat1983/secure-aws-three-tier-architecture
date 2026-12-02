@@ -74,7 +74,7 @@ The frontend and backend are packaged as separate Docker images. The AWS infrast
 
 ### Architecture Diagram
 
-The following diagram is the supplied project architecture image. It is stored in the repository at `docs/images/securevault-architecture.png`.
+The following diagram is the supplied project architecture image. It is stored in the repository at `docs/images/securevault-architecture.svg`.
 
 ![SecureVault AWS architecture](docs/images/securevault-architecture.svg)
 
@@ -146,12 +146,35 @@ The backend uses Python, Flask, Gunicorn, PyMySQL, bcrypt, `cryptography`/Fernet
 
 ### Authentication and Vault Encryption
 
-- User login passwords are hashed using bcrypt before being stored in MySQL.
-- Flask uses a separate session-signing key to sign session cookies.
-- The backend encrypts each user-saved vault secret with Fernet before storing the encrypted value in MySQL.
-- When a user requests a secret, the backend verifies ownership and decrypts the value before returning it.
+SecureVault handles account passwords and user-stored secrets differently because they serve different purposes.
 
-The Fernet key is required to decrypt existing vault entries. Losing it means those entries cannot be decrypted. Key rotation therefore requires a migration plan that preserves the ability to decrypt and re-encrypt existing records.
+**1. User Account Passwords — bcrypt Hashing**
+
+- When a user registers, the backend hashes the password using **bcrypt** before storing it in MySQL.
+- bcrypt generates a random salt for each password using `bcrypt.gensalt(12)`.
+- The cost factor is set to `12`, making password verification computationally more expensive and helping resist brute-force attacks.
+- The database stores the resulting bcrypt hash, including the salt and cost information. The original password is never stored.
+- During login, the backend retrieves the stored hash and uses `bcrypt.checkpw()` to verify the entered password against it.
+- The password is never decrypted because hashing is a one-way operation.
+
+**2. User-Saved Vault Secrets — Fernet Encryption**
+
+Unlike account passwords, vault secrets must be recoverable because users need to retrieve their original values.
+
+- When a user saves a secret, the backend encrypts it using **Fernet** before inserting it into MySQL.
+- The database stores only the encrypted ciphertext, not the original secret.
+- The Fernet key is stored in AWS Secrets Manager and retrieved by the backend at application startup using its EC2 IAM role.
+- When a user requests a saved secret, the backend first checks that the entry belongs to the authenticated user.
+- The backend then decrypts the stored ciphertext using the Fernet key and returns the original secret.
+
+Fernet provides authenticated symmetric encryption using AES-128-CBC and HMAC-SHA256.
+
+**Key management:** All backend instances use the same Fernet key so that any healthy instance can decrypt existing vault entries. Losing this key means the encrypted entries cannot be recovered. Key rotation therefore requires a migration plan that preserves access to existing encrypted records.
+
+**The key distinction:**
+
+- Account passwords are hashed because the application only needs to verify them.
+- Vault secrets are encrypted because the application must be able to recover and display their original values.
 
 ### Application Secrets
 
@@ -188,6 +211,7 @@ Instance configuration includes:
 - IMDSv2 required.
 - Metadata hop limit 1 for frontend instances and 2 for backend instances. The backend container needs access to instance-role credentials to retrieve its required secrets.
 - No public EC2 IP addresses and no inbound SSH rule.
+- **EC2 Detailed Monitoring:** Enabled on both frontend and backend Launch Templates, publishing EC2 metrics to CloudWatch at 1-minute intervals instead of the default 5-minute intervals. This provides more frequent metric data to the CPU-based Auto Scaling policies, allowing them to detect workload changes sooner and potentially improve scaling responsiveness.
 
 ### Load Balancers
 
@@ -617,6 +641,7 @@ The project implements a secured three-tier AWS architecture, but the following 
 - A rotation process is needed for database credentials, application keys, and the Fernet key. Fernet rotation requires a migration plan for existing encrypted records.
 - Trivy findings require review and remediation; the backend base image/runtime should be reviewed and upgraded.
 - CloudWatch alarms do not currently publish to SNS or send email notifications.
+- **CloudWatch Agent for OS-Level Monitoring:** Evaluate installing and configuring the Amazon CloudWatch Agent on frontend and backend EC2 instances to collect additional operating-system metrics, including memory utilization, filesystem usage, and swap utilization. These metrics would provide better visibility into instance resource consumption and help identify memory pressure. Monitor the agent's resource overhead before considering any instance-type upgrades.
 - Formal unit, integration, end-to-end, security, resilience, and performance testing needs documented evidence.
 - An RDS backup restore exercise and disaster-recovery procedure need to be performed and documented.
 - AWS Security Hub CSPM and AWS Config may be evaluated.
